@@ -22,9 +22,40 @@ export interface ProviderService {
   removeProfile(profile: string): Promise<void>;
 }
 
-export function createCliProvider(directory: string): ProviderService {
+interface UsageConnection {
+  ready: Promise<unknown>;
+  read(): Promise<Snapshot>;
+  close(): void | Promise<unknown>;
+  isClosed(): boolean;
+}
+
+interface UsageWorker {
+  connection?: UsageConnection;
+  expiresAt: number;
+  idleTimer?: NodeJS.Timeout;
+  checking?: Promise<Snapshot>;
+}
+
+const idleLifetime = 7 * 60_000;
+const maxLifetime = 30 * 60_000;
+const maxWorkers = 3;
+
+async function withDeadline<T>(operation: Promise<T>, milliseconds: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([operation, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Provider usage check timed out. Retry shortly.')), milliseconds);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+export function createCliProvider(directory: string): ProviderService & { close(): Promise<void> } {
   let readers = 0;
   const waiting: (() => void)[] = [];
+  const workers = new Map<string, UsageWorker>();
+  let startup = Promise.resolve();
+  let retiring = Promise.resolve();
+  let closed = false;
   async function limited<T>(operation: () => Promise<T>): Promise<T> {
     if (readers >= 2) await new Promise<void>(resolve => waiting.push(resolve));
     else readers++;
@@ -52,34 +83,32 @@ export function createCliProvider(directory: string): ProviderService {
     const path = profilePath(profileId);
     const client = new CodexClient(codexBinary, path, environment(path));
     try { await client.initialize(); return client; }
-    catch (error) { client.close(); throw error; }
+    catch (error) { await client.close(); throw error; }
   }
-  async function usage(provider: Provider, profile: string | null, key?: string): Promise<Snapshot> {
-    if (provider === 'opencode') {
-      if (!key) throw new Error('Connect an OpenCode key first.');
-      const response = await fetch('https://opencode.ai/zen/go/v1/usage', { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(20_000), redirect: 'error' });
-      if (!response.ok) throw new Error('OpenCode usage could not refresh. Check the key and retry.');
-      const reading = parseGoUsage(await response.json(), '');
-      if (!reading || !reading.windows.length || reading.windows.some(w => w.usedPercent == null || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100)) throw new Error('OpenCode did not return valid usage.');
-      return { email: null, identity: null, plan: 'Go', resetCredits: null, windows: reading.windows.map(w => ({ id: w.kind, label: w.kind === 'five_hour' ? '5-hour' : w.kind === 'weekly' ? 'Weekly' : 'Monthly', usedPercent: w.usedPercent ?? 0, resetsAt: w.resetsAt ?? null })) };
-    }
-    if (!profile) throw new Error('Connect this account first.');
+  async function readCodex(connection: CodexClient) {
+    const [account, limits] = await Promise.all([
+      connection.request('account/read', { refreshToken: false }),
+      connection.request('account/rateLimits/read'),
+    ]);
+    return codexSnapshot(account, limits);
+  }
+  function parkIdleWorkers() {
+    for (const [profile, worker] of workers) if (!worker.checking) releaseWorker(profile, worker);
+    return retiring;
+  }
+  function usageConnection(provider: 'codex' | 'claude', path: string): UsageConnection {
     if (provider === 'codex') {
-      const connection = await client(profile);
-      try {
-        const [account, limits] = await Promise.all([
-          connection.request('account/read', { refreshToken: false }),
-          connection.request('account/rateLimits/read'),
-        ]);
-        return codexSnapshot(account, limits);
-      }
-      finally { connection.close(); }
+      const connection = new CodexClient(codexBinary, path, environment(path));
+      return {
+        ready: connection.initialize(),
+        read: () => readCodex(connection),
+        close: () => connection.close(),
+        isClosed: () => connection.closed,
+      };
     }
-    const path = profilePath(profile);
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 35_000);
     const session = query({
-      // A never-yielding input initializes the CLI without making a model request.
+      // Stream stays open for usage requests without sending model prompts.
       // oxlint-disable-next-line require-yield
       prompt: (async function* () { if (!abort.signal.aborted) await new Promise<void>(resolve => abort.signal.addEventListener('abort', () => resolve(), { once: true })); })(),
       options: {
@@ -89,17 +118,98 @@ export function createCliProvider(directory: string): ProviderService {
         stderr: () => {},
       },
     });
+    const initialized = session.initializationResult();
+    return {
+      ready: initialized,
+      async read() {
+        const result = await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+        return claudeSnapshot((await initialized).account, result);
+      },
+      close() { abort.abort(); return session.return(); },
+      isClosed: () => abort.signal.aborted,
+    };
+  }
+  function releaseWorker(profile: string, worker = workers.get(profile)) {
+    if (!worker || workers.get(profile) !== worker) return retiring;
+    workers.delete(profile);
+    clearTimeout(worker.idleTimer);
+    const closing = Promise.resolve(worker.connection?.close());
+    retiring = Promise.allSettled([retiring, closing]).then(() => {});
+    return retiring;
+  }
+  async function checkWorker(profile: string, worker: UsageWorker, initialized: Promise<UsageConnection>) {
     try {
-      const initialized = await session.initializationResult();
-      const result = await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
-      return claudeSnapshot(initialized.account, result);
-    } catch { throw new Error('Claude usage could not refresh. Retry or reconnect.'); }
-    finally { clearTimeout(timer); abort.abort(); session.close(); }
+      const connection = await initialized;
+      if (workers.get(profile) !== worker) throw new Error('Usage check was cancelled.');
+      return await withDeadline(connection.read(), 30_000);
+    } catch (error) {
+      releaseWorker(profile, worker);
+      throw error;
+    } finally {
+      worker.checking = undefined;
+      if (workers.get(profile) === worker) {
+        workers.delete(profile);
+        workers.set(profile, worker);
+        worker.idleTimer = setTimeout(() => { void releaseWorker(profile, worker); }, Math.min(idleLifetime, worker.expiresAt - Date.now()));
+        worker.idleTimer.unref();
+      }
+    }
+  }
+  function cliUsage(provider: 'codex' | 'claude', profile: string) {
+    const path = profilePath(profile);
+    let worker = workers.get(profile);
+    if (worker?.checking) return worker.checking;
+    if (worker && (worker.connection?.isClosed() || worker.expiresAt <= Date.now())) {
+      releaseWorker(profile, worker);
+      worker = undefined;
+    }
+    let initialized: Promise<UsageConnection>;
+    if (!worker) {
+      if (workers.size >= maxWorkers) {
+        // Replace the newest idle entry so a dashboard-wide scan keeps some reuse.
+        const idle = [...workers].findLast(([, candidate]) => !candidate.checking);
+        if (!idle) throw new Error('Usage checks are busy. Retry shortly.');
+        releaseWorker(...idle);
+      }
+      const newWorker: UsageWorker = { expiresAt: Date.now() + maxLifetime };
+      workers.set(profile, newWorker);
+      // Two simultaneous cold starts compete for CPU on the small VM.
+      initialized = startup.then(async () => {
+        await retiring;
+        if (workers.get(profile) !== newWorker) throw new Error('Usage check was cancelled.');
+        const connection = usageConnection(provider, path);
+        newWorker.connection = connection;
+        await withDeadline(connection.ready, 25_000);
+        return connection;
+      });
+      startup = initialized.then(() => {}, () => {});
+      worker = newWorker;
+    } else {
+      initialized = Promise.resolve(worker.connection!);
+    }
+    clearTimeout(worker.idleTimer);
+    worker.checking = checkWorker(profile, worker, initialized);
+    return worker.checking;
+  }
+  async function usage(provider: Provider, profile: string | null, key?: string): Promise<Snapshot> {
+    if (closed) throw new Error('Allowance is restarting. Retry shortly.');
+    if (provider !== 'opencode') {
+      if (!profile) throw new Error('Connect this account first.');
+      return cliUsage(provider, profile);
+    }
+    if (!key) throw new Error('Connect an OpenCode key first.');
+    const response = await fetch('https://opencode.ai/zen/go/v1/usage', { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(20_000), redirect: 'error' });
+    if (!response.ok) throw new Error('OpenCode usage could not refresh. Check the key and retry.');
+    const reading = parseGoUsage(await response.json(), '');
+    if (!reading || !reading.windows.length || reading.windows.some(w => w.usedPercent == null || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100)) throw new Error('OpenCode did not return valid usage.');
+    return { email: null, identity: null, plan: 'Go', resetCredits: null, windows: reading.windows.map(w => ({ id: w.kind, label: w.kind === 'five_hour' ? '5-hour' : w.kind === 'weekly' ? 'Weekly' : 'Monthly', usedPercent: w.usedPercent ?? 0, resetsAt: w.resetsAt ?? null })) };
   }
   return {
-    usage: (provider, profile, key) => limited(() => usage(provider, profile, key)),
+    usage: (name, profile, key) => limited(() => usage(name, profile, key)),
     async start(provider) {
       if (provider === 'opencode') throw new Error('OpenCode uses an API key.');
+      if (closed) throw new Error('Allowance is restarting. Retry shortly.');
+      await parkIdleWorkers();
       const profile = randomUUID();
       const path = profilePath(profile);
       await mkdir(path, { recursive: true, mode: 0o700 });
@@ -113,8 +223,8 @@ export function createCliProvider(directory: string): ProviderService {
         try {
           const result = record(await connection.request('account/login/start', { type: 'chatgptDeviceCode' }));
           if (typeof result.verificationUrl !== 'string' || new URL(result.verificationUrl).origin !== 'https://auth.openai.com' || typeof result.userCode !== 'string') throw new Error('Unexpected sign-in response.');
-          return { profile, info: { url: result.verificationUrl, code: result.userCode, needsCode: false, expiresAt }, status: () => status, submit: () => {}, close: () => connection.close() };
-        } catch { connection.close(); await rm(path, { recursive: true, force: true }); throw new Error('Codex sign-in could not start. Enable device-code login in ChatGPT settings and retry.'); }
+          return { profile, info: { url: result.verificationUrl, code: result.userCode, needsCode: false, expiresAt }, status: () => status, submit: () => {}, close: () => { void connection.close(); } };
+        } catch { await connection.close(); await rm(path, { recursive: true, force: true }); throw new Error('Codex sign-in could not start. Enable device-code login in ChatGPT settings and retry.'); }
       }
       const child = spawn(claudeBinary, ['auth', 'login', '--claudeai'], { cwd: path, env: environment(path), stdio: ['pipe', 'pipe', 'pipe'] });
       child.stdin.on('error', () => {});
@@ -143,13 +253,23 @@ export function createCliProvider(directory: string): ProviderService {
       } catch { close(); await rm(path, { recursive: true, force: true }); throw new Error('Claude sign-in could not start. Retry shortly.'); }
     },
     async reset(profile, key) {
+      await releaseWorker(profile);
+      await parkIdleWorkers();
       const connection = await client(profile);
       try {
         const result = record(await connection.request('account/rateLimitResetCredit/consume', { idempotencyKey: key }));
         if (!['reset', 'alreadyRedeemed', 'nothingToReset', 'noCredit'].includes(result.outcome as string)) throw new Error('Reset result unknown. Retry the same reset.');
         return result.outcome as ResetOutcome;
-      } finally { connection.close(); }
+      } finally { await connection.close(); }
     },
-    async removeProfile(profile) { await rm(profilePath(profile), { recursive: true, force: true }); },
+    async removeProfile(profile) {
+      await releaseWorker(profile);
+      await rm(profilePath(profile), { recursive: true, force: true });
+    },
+    close() {
+      closed = true;
+      for (const profile of workers.keys()) releaseWorker(profile);
+      return retiring;
+    },
   };
 }

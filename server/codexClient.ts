@@ -6,6 +6,9 @@ const methods = new Set(['initialize', 'account/read', 'account/rateLimits/read'
 export class CodexClient {
   readonly child: ChildProcessWithoutNullStreams;
   private nextId = 0;
+  private stopped = false;
+  private readonly exited: Promise<void>;
+  get closed() { return this.stopped; }
   private pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   onLogin: (success: boolean) => void = () => {};
   onClose: () => void = () => {};
@@ -28,16 +31,20 @@ export class CodexClient {
       else pending.resolve(message.result);
     });
     const ended = () => {
+      this.stopped = true;
       lines.close();
       for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error('Codex connection closed. Retry or reconnect.')); }
       this.pending.clear(); this.onClose();
     };
-    this.child.once('exit', ended);
-    this.child.once('error', ended);
+    this.exited = new Promise(resolve => {
+      this.child.once('close', () => { ended(); resolve(); });
+    });
+    this.child.once('error', () => { /* The close event handles pending requests. */ });
     this.child.stdin.on('error', () => {});
   }
   request(method: string, params: unknown = null): Promise<unknown> {
     if (!methods.has(method)) throw new Error('Unsupported Codex method.');
+    if (this.closed) return Promise.reject(new Error('Codex connection closed. Retry or reconnect.'));
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Codex timed out. Retry shortly.')); }, 30_000);
@@ -50,9 +57,14 @@ export class CodexClient {
     this.child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n');
   }
   close() {
-    this.child.stdin.end();
-    this.child.kill('SIGTERM');
-    const timer = setTimeout(() => { if (this.child.exitCode === null) this.child.kill('SIGKILL'); }, 2000);
-    timer.unref();
+    if (!this.stopped) {
+      this.stopped = true;
+      this.child.stdin.end();
+      this.child.kill('SIGTERM');
+      const timer = setTimeout(() => { if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill('SIGKILL'); }, 2000);
+      timer.unref();
+      void this.exited.then(() => clearTimeout(timer));
+    }
+    return this.exited;
   }
 }

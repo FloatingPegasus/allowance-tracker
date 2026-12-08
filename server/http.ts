@@ -7,9 +7,10 @@ import { resolve } from 'node:path';
 export function runtime(origin: string, directory = resolve(process.env.ALLOWANCE_DATA_DIR || '.allowance')) {
   process.umask(0o077);
   const store = new PrivateStore(directory);
-  const api = createPrivateApi(store, createCliProvider(directory), origin);
+  const provider = createCliProvider(directory);
+  const api = createPrivateApi(store, provider, origin);
   return {
-    async close() { await api.close(); store.close(); },
+    async close() { await provider.close(); await api.close(); store.close(); },
     async handle(req: IncomingMessage, res: ServerResponse) {
       try {
         if (req.headers.host !== new URL(origin).host) { res.writeHead(421); res.end('Unexpected host.'); return; }
