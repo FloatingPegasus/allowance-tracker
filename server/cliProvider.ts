@@ -66,7 +66,13 @@ export function createCliProvider(directory: string): ProviderService {
     if (!profile) throw new Error('Connect this account first.');
     if (provider === 'codex') {
       const connection = await client(profile);
-      try { return codexSnapshot(await connection.request('account/read', { refreshToken: false }), await connection.request('account/rateLimits/read')); }
+      try {
+        const [account, limits] = await Promise.all([
+          connection.request('account/read', { refreshToken: false }),
+          connection.request('account/rateLimits/read'),
+        ]);
+        return codexSnapshot(account, limits);
+      }
       finally { connection.close(); }
     }
     const path = profilePath(profile);

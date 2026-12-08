@@ -74,6 +74,7 @@ export function createPrivateApi(store: PrivateStore, provider: ProviderService,
   const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
   const send = (status: number, value: unknown, extra = {}) => Response.json(value, { status, headers: { ...headers, ...extra } });
   const busy = new Set<string>();
+  const refreshing = new Map<string, Promise<void>>();
   const attempts = new Map<string, LoginAttempt>();
   const cancel = async (id: string) => {
     const attempt = attempts.get(id);
@@ -139,6 +140,12 @@ export function createPrivateApi(store: PrivateStore, provider: ProviderService,
         const match = /^\/api\/accounts\/([^/]+)\/(refresh|connect|poll|code|cancel|key|settings|disconnect|remove|reset)$/.exec(route);
         if (!match || !uuid(match[1])) throw new ApiError(404, 'Account not found.');
         const [, id, action] = match;
+        if (action === 'refresh' && refreshing.has(id)) {
+          await refreshing.get(id);
+          const updated = store.account(id);
+          if (!updated) throw new ApiError(404, 'Account not found.');
+          return send(200, { account: publicAccount(updated) });
+        }
         if (busy.has(id)) throw new ApiError(409, 'Account is busy. Retry shortly.');
         busy.add(id);
         try {
@@ -155,7 +162,14 @@ export function createPrivateApi(store: PrivateStore, provider: ProviderService,
             }
           } else if (action === 'refresh') {
             if (!row.connected) throw new ApiError(400, 'Connect this account first.');
-            if (store.allow(`refresh:${id}`, 1, 30_000)) await refresh(row);
+            const age = Date.now() - Date.parse(row.checkedAt || '');
+            const fresh = age >= 0 && age < 5 * 60_000 && !row.error;
+            if (!(body.ifStale === true && fresh) && store.allow(`refresh:${id}`, 1, 30_000)) {
+              const check = refresh(row);
+              refreshing.set(id, check);
+              try { await check; } finally { refreshing.delete(id); }
+            }
+            return send(200, { account: publicAccount(row) });
           } else if (action === 'connect') {
             if (!store.allow('connect', 15, 3600_000)) throw new ApiError(429, 'Too many sign-in attempts. Try again later.');
             if (attempts.size >= 3 && !attempts.has(id)) throw new ApiError(409, 'Finish or cancel another sign-in first.');

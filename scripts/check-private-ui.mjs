@@ -44,7 +44,11 @@ try {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/api/accounts', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
   await page.goto(origin);
+  await page.getByRole('alert').filter({ hasText: '503' }).waitFor();
+  assert.equal(await page.getByLabel('Password', { exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
   await page.getByLabel('Password', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.getByRole('heading', { name: 'Your accounts' }).waitFor();
@@ -60,8 +64,10 @@ try {
   assert.equal(await page.evaluate(() => localStorage.length), 0);
   await cards.nth(0).getByRole('button', { name: 'Set billing date' }).click();
   await cards.nth(0).getByLabel('Billing date', { exact: true }).fill('2026-01-31');
-  await cards.nth(0).getByRole('button', { name: 'Save date' }).click();
-  await page.waitForResponse(response => response.url().endsWith('/settings') && response.status() === 200);
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/settings') && response.status() === 200),
+    cards.nth(0).getByRole('button', { name: 'Save date' }).click(),
+  ]);
   await page.reload();
   await cards.nth(0).getByText(/Expected billing/).waitFor();
   let resetCalls = 0;
@@ -79,6 +85,32 @@ try {
   await page.getByText('Reset used.', { exact: false }).waitFor();
   assert.equal(resetCalls, 1);
   assert.equal(await cards.nth(0).getByRole('meter').getAttribute('aria-valuenow'), '100');
+  const started = [];
+  const gates = accounts.map(() => Promise.withResolvers());
+  await page.route('**/api/accounts/*/refresh', async route => {
+    const id = new URL(route.request().url()).pathname.split('/')[3];
+    const index = accounts.findIndex(a => a.id === id);
+    started.push(index);
+    await gates[index].promise;
+    if (index === 2) await route.fulfill({ status: 502, body: '' });
+    else await route.fulfill({ json: { account: accounts[index] } });
+  });
+  await page.getByRole('button', { name: 'Refresh all' }).click();
+  await cards.nth(0).getByText('Checking Codex usage…').waitFor();
+  await cards.nth(2).getByText('Queued for refresh').waitFor();
+  assert.equal(await cards.nth(2).getByRole('meter').getAttribute('aria-valuenow'), '50');
+  await page.screenshot({ path: join(directory, 'refreshing.png'), fullPage: true });
+  gates[1].resolve();
+  await cards.nth(2).getByText('Checking Claude usage…').waitFor();
+  await cards.nth(1).getByRole('button', { name: 'Refresh usage' }).waitFor();
+  assert.equal(await cards.nth(1).getByRole('button', { name: 'Refresh usage' }).isEnabled(), true);
+  await cards.nth(2).getByText('Still waiting for Claude…').waitFor();
+  gates[0].resolve();
+  gates[2].resolve();
+  await cards.nth(2).getByText(/incomplete reply.*502/).waitFor();
+  assert.deepEqual(started.toSorted(), [0,1,2]);
+  assert.equal(await cards.nth(2).getByRole('meter').getAttribute('aria-valuenow'), '50');
+  await page.unroute('**/api/accounts/*/refresh');
   await page.route('**/api/accounts/*/refresh', route => route.fulfill({ json: { account: { ...accounts[1], error: 'Usage could not refresh. Retry or reconnect.' } } }));
   await cards.nth(1).getByRole('button', { name: 'Refresh usage' }).click();
   await cards.nth(1).getByRole('alert').waitFor();
@@ -86,7 +118,8 @@ try {
   await page.screenshot({ path: join(directory, 'desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'Phone view must not overflow');
-  await page.screenshot({ path: join(directory, 'phone.png'), fullPage: true });
+  await cards.nth(2).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(directory, 'phone.png') });
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await page.getByLabel('Password', { exact: true }).waitFor();
   await page.reload();

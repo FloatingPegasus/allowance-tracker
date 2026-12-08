@@ -49,6 +49,27 @@ describe('private account API', () => {
     expect(body.account.checkedAt).toBe(row.checkedAt); expect(body.account.windows).toEqual(row.windows);
     expect(body.account.error).toContain('could not refresh'); expect(JSON.stringify(body)).not.toContain('sensitive');
   });
+  it('shares a simultaneous refresh and skips recent background checks', async () => {
+    const row = connected();
+    const started = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<Snapshot>();
+    vi.mocked(provider.usage).mockImplementationOnce(() => { started.resolve(); return reading.promise; });
+    const route = `accounts/${row.id}/refresh`;
+    const first = request(route, {});
+    await started.promise;
+    const second = request(route, { ifStale: true });
+    await new Promise(resolve => setImmediate(resolve));
+    reading.resolve(snapshot);
+    const [one, two] = await Promise.all([first, second]);
+    expect(one.status).toBe(200);
+    expect(await two.json()).toEqual(await one.json());
+    expect(provider.usage).toHaveBeenCalledTimes(1);
+    store.db.exec('DELETE FROM throttles');
+    await request(route, { ifStale: true });
+    expect(provider.usage).toHaveBeenCalledTimes(1);
+    await request(route, {});
+    expect(provider.usage).toHaveBeenCalledTimes(2);
+  });
   it('requires reset confirmation and deduplicates successful retries', async () => {
     const row = connected(); const requestId = randomUUID();
     expect((await request(`accounts/${row.id}/reset`, { requestId })).status).toBe(400);

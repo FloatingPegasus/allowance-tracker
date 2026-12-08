@@ -1,13 +1,13 @@
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("/fonts/JetBrainsMono-Regular.woff2") format("woff2");
+  src: url("./fonts/JetBrainsMono-Regular.woff2") format("woff2");
   font-style: normal;
   font-weight: 400;
   font-display: swap;
 }
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("/fonts/JetBrainsMono-SemiBold.woff2") format("woff2");
+  src: url("./fonts/JetBrainsMono-SemiBold.woff2") format("woff2");
   font-style: normal;
   font-weight: 600;
   font-display: swap;
@@ -74,6 +74,16 @@ summary { cursor: pointer; width: fit-content; }
 .account-login { margin: .35rem 0 0; font-size: .9rem; overflow-wrap: anywhere; }
 .workspace-name { overflow-wrap: anywhere; }
 .sync-status { margin: .65rem 0; font-size: .8rem; color: var(--muted); }
+.sync-status.working, .sync-status.queued { display: flex; align-items: center; gap: .5rem; }
+.sync-status.working::before, .sync-status.queued::before {
+  content: ""; width: .75rem; height: .75rem; border: 2px solid currentColor; border-radius: 50%;
+}
+.sync-status.queued::before { border-style: dotted; }
+.sync-status.working::before { border-right-color: transparent; }
+@media (prefers-reduced-motion: no-preference) {
+  .sync-status.working::before { animation: checking .9s linear infinite; }
+  @keyframes checking { to { transform: rotate(1turn); } }
+}
 .sync-status.synced { color: var(--ok); }
 .connection-actions button, .card-actions button { font-size: .85rem; }
 .usage-heading { margin: 0 0 .75rem; font-size: .8rem; font-weight: 600; }
